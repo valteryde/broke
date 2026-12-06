@@ -42,6 +42,13 @@ def _headline(value: Any, fallback: str) -> str:
     return " ".join(words[:12])
 
 
+# Grok spends max_tokens on reasoning and the checklist JSON is cut off.
+# Ask for no reasoning. When a model cannot turn it off, or the reply is
+# not usable JSON, retry with a budget reasoning cannot fill.
+_REVIEW_TOKENS = 2000
+_WIDE_TOKENS = 8000
+
+
 def _parse_json(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     if text.startswith("```"):
@@ -49,10 +56,37 @@ def _parse_json(raw: str) -> dict[str, Any]:
         if text.endswith("```"):
             text = text[:-3]
         text = text.strip()
-    parsed = json.loads(text)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        if start < 0:
+            raise
+        parsed, _end = json.JSONDecoder().raw_decode(text[start:])
     if not isinstance(parsed, dict):
         raise ValueError("Review JSON must be an object")
     return parsed
+
+
+def _reasoning_rejected(exc: Exception) -> bool:
+    return "reasoning" in str(exc).lower()
+
+
+def _create_completion(
+    client, model: str, system: str, user: str, max_tokens: int, effort: str | None
+):
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    }
+    if effort:
+        kwargs["extra_body"] = {"reasoning": {"effort": effort}}
+    return client.chat.completions.create(**kwargs)
 
 
 def _complete(config: dict, system: str, user: str, max_tokens: int) -> str | None:
@@ -61,24 +95,60 @@ def _complete(config: dict, system: str, user: str, max_tokens: int) -> str | No
     except ImportError:
         logger.warning("openai package is missing")
         return None
-    try:
-        client = openai.OpenAI(api_key=config["api_key"], base_url=config.get("base_url"))
-        response = client.chat.completions.create(
-            model=config.get("model") or "gpt-4o-mini",
-            temperature=0.2,
-            max_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        )
-        return response.choices[0].message.content or ""
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Anonymous report model call failed: %s", exc)
-        return None
+    client = openai.OpenAI(
+        api_key=config["api_key"],
+        base_url=config.get("base_url") or None,
+        timeout=45,
+        max_retries=1,
+    )
+    model = config.get("model") or "gpt-4o-mini"
+    wide = max(max_tokens * 4, _WIDE_TOKENS)
+    plans: list[dict[str, Any]] = [
+        {"effort": "none", "max_tokens": max_tokens},
+        {"effort": "none", "max_tokens": wide},
+    ]
+    index = 0
+    while index < len(plans):
+        plan = plans[index]
+        index += 1
+        try:
+            response = _create_completion(
+                client, model, system, user, plan["max_tokens"], plan["effort"]
+            )
+        except Exception as exc:  # noqa: BLE001
+            if plan["effort"] == "none" and _reasoning_rejected(exc):
+                logger.warning(
+                    "Model rejected reasoning off; leaving room for the answer: %s", exc
+                )
+                plans = [
+                    {"effort": "low", "max_tokens": wide},
+                    {"effort": None, "max_tokens": wide},
+                ]
+                index = 0
+                continue
+            logger.warning("Anonymous report model call failed: %s", exc)
+            continue
+        text = ""
+        finish = None
+        if response.choices:
+            finish = response.choices[0].finish_reason
+            text = response.choices[0].message.content or ""
+        try:
+            _parse_json(text)
+        except (ValueError, json.JSONDecodeError):
+            logger.warning(
+                "Anonymous report model call returned unusable JSON (finish=%s, chars=%s)",
+                finish,
+                len(text),
+            )
+            continue
+        return text
+    return None
 
 
-def review_anon_report(kind: str, answers: dict[str, str], fields: list) -> dict[str, Any] | None:
+def review_anon_report(
+    kind: str, answers: dict[str, str], fields: list
+) -> dict[str, Any] | None:
     """Return a headline and one note per field, or None when the call cannot be used."""
     config = get_ai_config()
     if not config:
@@ -127,25 +197,46 @@ Bar for each field:
 Report:
 {chr(10).join(lines)}
 """
-    raw = _complete(config, system, user, max_tokens=700)
-    if not raw:
-        return None
-    try:
-        parsed = _parse_json(raw)
-    except (ValueError, json.JSONDecodeError):
-        return None
+    for limit in (_REVIEW_TOKENS, _WIDE_TOKENS):
+        raw = _complete(config, system, user, max_tokens=limit)
+        if not raw:
+            return None
+        try:
+            verdict = _verdict_from_model(_parse_json(raw), fields)
+        except (ValueError, json.JSONDecodeError):
+            verdict = None
+        if verdict:
+            return verdict
+    return None
 
+
+def _passed(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return bool(value)
+
+
+def _verdict_from_model(parsed: dict[str, Any], fields: list) -> dict[str, Any] | None:
     incoming = parsed.get("notes")
     if not isinstance(incoming, list):
         return None
+    labels = {}
+    for field in fields:
+        labels[field.key.lower()] = field.key
+        labels[field.label.lower().rstrip("?")] = field.key
     by_field = {}
     for item in incoming:
         if not isinstance(item, dict):
             continue
-        key = str(item.get("field", "")).strip()
+        raw_key = str(item.get("field", "")).strip().lower().rstrip("?")
+        key = labels.get(raw_key, "")
         message = _one_sentence(item.get("message"))
         if key and message:
-            by_field[key] = {"field": key, "ok": bool(item.get("ok")), "message": message}
+            by_field[key] = {
+                "field": key,
+                "ok": _passed(item.get("ok")),
+                "message": message,
+            }
 
     notes = []
     for field in fields:
@@ -156,7 +247,9 @@ Report:
 
     ready = all(note["ok"] for note in notes)
     fallback = (
-        "This is specific enough to send." if ready else "Add the details this report still needs."
+        "This is specific enough to send."
+        if ready
+        else "Add the details this report still needs."
     )
     return {"headline": _headline(parsed.get("headline"), fallback), "notes": notes}
 
@@ -172,9 +265,13 @@ def enrich_anon_ticket(
     if not config:
         return None
 
-    project_lines = [f"- {item.get('id')}: {item.get('name')}" for item in projects if item.get("id")]
+    project_lines = [
+        f"- {item.get('id')}: {item.get('name')}" for item in projects if item.get("id")
+    ]
     catalog = "\n".join(project_lines) if project_lines else "- (none)"
-    answer_lines = "\n".join(f"{key}: {value}" for key, value in answers.items() if value)
+    answer_lines = "\n".join(
+        f"{key}: {value}" for key, value in answers.items() if value
+    )
     system = "You score a filed report for a tracker. Output JSON only. Do not rewrite the report."
     user = f"""Kind: {kind}
 Title: {ticket.title}
@@ -225,7 +322,8 @@ def _assist_exists(ticket_id: str) -> bool:
     return (
         TicketUpdateMessage.select()
         .where(
-            (TicketUpdateMessage.ticket == ticket_id) & (TicketUpdateMessage.title == _ASSIST_TITLE)
+            (TicketUpdateMessage.ticket == ticket_id)
+            & (TicketUpdateMessage.title == _ASSIST_TITLE)
         )
         .exists()
     )
@@ -258,7 +356,11 @@ def handle_anon_ticket_enrich(ticket_id: str | None = None, **_event: Any) -> No
         try:
             payload = json.loads(draft.payload)
             kind = str(payload.get("kind") or "")
-            answers = payload.get("answers") if isinstance(payload.get("answers"), dict) else {}
+            answers = (
+                payload.get("answers")
+                if isinstance(payload.get("answers"), dict)
+                else {}
+            )
         except json.JSONDecodeError:
             _write_assist(ticket.id, "Intake assist could not score this ticket.")
             return
@@ -266,7 +368,9 @@ def handle_anon_ticket_enrich(ticket_id: str | None = None, **_event: Any) -> No
         from .anon_intake import active_project
         from .models import active_projects_ordered
 
-        projects = [{"id": row.id, "name": row.name} for row in active_projects_ordered()]
+        projects = [
+            {"id": row.id, "name": row.name} for row in active_projects_ordered()
+        ]
         try:
             result = enrich_anon_ticket(ticket, kind, answers, projects)
         except Exception:
@@ -289,7 +393,9 @@ def handle_anon_ticket_enrich(ticket_id: str | None = None, **_event: Any) -> No
         estimate_label = ""
         if ticket.estimate_minutes is None and result["estimate"]:
             try:
-                minutes = coerce_estimate_minutes(result["estimate"], integer_is_minutes=False)
+                minutes = coerce_estimate_minutes(
+                    result["estimate"], integer_is_minutes=False
+                )
             except ValueError:
                 minutes = None
             if minutes:

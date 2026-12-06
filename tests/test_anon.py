@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from ward import Scope, fixture, test
 
-from app.utils.anon_enrich import review_anon_report
+from app.utils.anon_enrich import _complete, review_anon_report
 from app.utils.anon_intake import checked_fields, description_html, preserve_anon_kind
 from app.utils.models import (
     AnonContact,
@@ -44,12 +44,18 @@ def problem_answers(seed: str | None = None) -> dict:
 @fixture(scope=Scope.Test)
 def anon_enabled_project(app=app):
     project_id = f"test-anon-proj-{uuid.uuid4().hex[:8]}"
-    project = create_test_project(project_id, "Test Anonymous Project", "For testing anon submissions")
+    project = create_test_project(
+        project_id, "Test Anonymous Project", "For testing anon submissions"
+    )
     GlobalSetting.delete().where(GlobalSetting.key == "anonymous_settings").execute()
     GlobalSetting.create(
         key="anonymous_settings",
         value=json.dumps(
-            {"enabled": True, "message": "Welcome! Please submit your ticket.", "projects": []}
+            {
+                "enabled": True,
+                "message": "Welcome! Please submit your ticket.",
+                "projects": [],
+            }
         ),
     )
     yield project
@@ -87,9 +93,17 @@ def _review(c, answers: dict) -> dict:
     return response.get_json()
 
 
-def _submit(c, answers: dict, primary: str, copies: list[str] | None = None, token: str | None = None):
+def _submit(
+    c,
+    answers: dict,
+    primary: str,
+    copies: list[str] | None = None,
+    token: str | None = None,
+):
     payload = dict(answers)
-    payload["review_token"] = token if token is not None else _review(c, answers)["review_token"]
+    payload["review_token"] = (
+        token if token is not None else _review(c, answers)["review_token"]
+    )
     payload["primary_email"] = primary
     payload["copy_emails"] = copies or []
     payload["priority"] = "urgent"
@@ -114,7 +128,9 @@ def _confirm(c, sent: list[dict], email: str):
 @test("the filed description starts with a summary and then each question")
 def _():
     answers = problem_answers("sum")
-    html_text = description_html("problem", answers, "/anon/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png")
+    html_text = description_html(
+        "problem", answers, "/anon/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+    )
     question = html_text.index("<h2>What is broken?</h2>")
     assert html_text.index("Summary") < question
     assert question < html_text.index(answers["detail"], question)
@@ -144,7 +160,9 @@ def _():
         "change": "Show the date on each row so the month can be closed without opening every invoice.",
     }
     improvement_html = description_html("improvement", improvement, None)
-    assert improvement_html.index("Summary") < improvement_html.index("What do you do today?")
+    assert improvement_html.index("Summary") < improvement_html.index(
+        "What do you do today?"
+    )
     assert "Show the date on each row" in improvement_html
 
     previous = '<h2 data-anon-kind="problem">Summary</h2><p>Login fails.</p>'
@@ -296,7 +314,10 @@ def _(c=client, project=anon_enabled_project):
     assert ticket.status == "intake"
     assert ticket.project == "TRIAGE"
     assert f"/anon/track/{ticket.anonymous_secret}" == body["track"]
-    assert AnonDraft.select().where(AnonDraft.payload.contains(answers["title"])).count() == 0
+    assert (
+        AnonDraft.select().where(AnonDraft.payload.contains(answers["title"])).count()
+        == 0
+    )
     track = c.get(body["track"])
     assert track.status_code == 200
     assert answers["title"].encode() in track.data
@@ -320,7 +341,10 @@ def _(c=client, project=anon_enabled_project):
         token = _review(c, answers)["review_token"]
         response = _submit(c, answers, "fail@example.com", token=token)
     assert response.status_code == 503
-    assert AnonDraft.select().where(AnonDraft.payload.contains(answers["title"])).count() == 0
+    assert (
+        AnonDraft.select().where(AnonDraft.payload.contains(answers["title"])).count()
+        == 0
+    )
     assert Ticket.select().where(Ticket.title == answers["title"]).count() == 0
 
 
@@ -358,7 +382,10 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     assert "ticket_id" not in body
     assert "possible_duplicates" not in body
     assert Ticket.select().count() == before
-    assert AnonDraft.select().where(AnonDraft.payload.contains(answers["title"])).count() == 1
+    assert (
+        AnonDraft.select().where(AnonDraft.payload.contains(answers["title"])).count()
+        == 1
+    )
     assert sent[0]["to"] == email
     assert answers["title"] in sent[0]["text"]
 
@@ -376,7 +403,9 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
 
 @test("unknown kind and a missing feature answer are rejected by name")
 def _(c=client, project=anon_enabled_project, sent=sent_mail):
-    unknown = c.post("/api/anon/review", json={"kind": "other", "title": "Hello there friend"})
+    unknown = c.post(
+        "/api/anon/review", json={"kind": "other", "title": "Hello there friend"}
+    )
     assert unknown.status_code == 400
     assert unknown.get_json()["field"] == "kind"
 
@@ -397,7 +426,10 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     thin_system["system"] = "phone"
     system_notes = _review(c, thin_system)
     assert system_notes["ready"] is False
-    assert any(note["field"] == "system" and note["ok"] is False for note in system_notes["notes"])
+    assert any(
+        note["field"] == "system" and note["ok"] is False
+        for note in system_notes["notes"]
+    )
 
     missing_system = problem_answers()
     missing_system.pop("system")
@@ -434,7 +466,9 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     assert ticket.priority == "medium"
     assert ticket.estimate_minutes is None
     assert ticket.anonymous_secret
-    assert ticket.description.index("Summary") < ticket.description.index("What is broken?")
+    assert ticket.description.index("Summary") < ticket.description.index(
+        "What is broken?"
+    )
     assert answers["detail"].strip() in ticket.description
     assert "What system is this on?" in ticket.description
     assert answers["system"] in ticket.description
@@ -446,7 +480,9 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     assert Ticket.select().where(Ticket.title == answers["title"]).count() == 1
 
 
-@test("an unconfirmed copy does not block, and an early copy is mailed when the ticket exists")
+@test(
+    "an unconfirmed copy does not block, and an early copy is mailed when the ticket exists"
+)
 def _(c=client, project=anon_enabled_project, sent=sent_mail):
     answers = problem_answers()
     primary = f"prim-{uuid.uuid4().hex[:6]}@example.com"
@@ -472,7 +508,11 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     _confirm(c, sent, primary)
     _confirm(c, sent, copy)
     _confirm(c, sent, copy)
-    received = [item for item in sent if item["to"] == copy and item["subject"] == "We received your report"]
+    received = [
+        item
+        for item in sent
+        if item["to"] == copy and item["subject"] == "We received your report"
+    ]
     assert len(received) == 1
 
 
@@ -505,7 +545,9 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     assert _submit(c, answers, email).status_code == 201
     confirmed = _confirm(c, sent, email)
     assert b"possible_duplicates" not in confirmed.data
-    ticket = Ticket.get(Ticket.title == answers["title"], Ticket.anonymous_secret.is_null(False))
+    ticket = Ticket.get(
+        Ticket.title == answers["title"], Ticket.anonymous_secret.is_null(False)
+    )
     internal = TicketUpdateMessage.get(
         (TicketUpdateMessage.ticket == ticket.id)
         & (TicketUpdateMessage.title == "Anonymous ticket created")
@@ -526,7 +568,9 @@ def _(auth=auth_client, user=auth_user, project=anon_enabled_project, sent=sent_
     email = f"stat-{uuid.uuid4().hex[:6]}@example.com"
     assert _submit(auth, answers, email).status_code == 201
     confirmed = _confirm(auth, sent, email)
-    ticket = Ticket.get(Ticket.anonymous_secret.is_null(False), Ticket.title == answers["title"])
+    ticket = Ticket.get(
+        Ticket.anonymous_secret.is_null(False), Ticket.title == answers["title"]
+    )
     before = len(sent)
     response = auth.patch(
         f"/api/tickets/{ticket.id}",
@@ -534,11 +578,15 @@ def _(auth=auth_client, user=auth_user, project=anon_enabled_project, sent=sent_
     )
     assert response.status_code == 200, response.data
     public = TicketUpdateMessage.get(
-        (TicketUpdateMessage.ticket == ticket.id) & (TicketUpdateMessage.public == 1) & (TicketUpdateMessage.title == "Status")
+        (TicketUpdateMessage.ticket == ticket.id)
+        & (TicketUpdateMessage.public == 1)
+        & (TicketUpdateMessage.title == "Status")
     )
     assert public.message == "Status is now Triage."
     assert user.username not in public.message
-    status_mail = [item for item in sent[before:] if item["subject"] == "Update on your report"]
+    status_mail = [
+        item for item in sent[before:] if item["subject"] == "Update on your report"
+    ]
     assert [item["to"] for item in status_mail] == [email]
     assert user.username not in status_mail[0]["text"]
     assert ticket.project not in status_mail[0]["text"]
@@ -555,7 +603,9 @@ def _(auth=auth_client, user=auth_user, project=anon_enabled_project, sent=sent_
     assert comment.status_code == 201
     track = auth.get(confirmed.location)
     assert phrase.encode() not in track.data
-    assert all(phrase not in item["text"] and phrase not in item["html"] for item in sent)
+    assert all(
+        phrase not in item["text"] and phrase not in item["html"] for item in sent
+    )
 
 
 @test("a public reply is mailed and shown on the tracking page")
@@ -566,7 +616,9 @@ def _(auth=auth_client, project=anon_enabled_project, sent=sent_mail):
     confirmed = _confirm(auth, sent, email)
     ticket = Ticket.get(Ticket.title == answers["title"])
     phrase = f"Please send the receipt number {uuid.uuid4().hex[:6]}"
-    response = auth.post(f"/api/tickets/{ticket.id}/public-reply", json={"body": phrase})
+    response = auth.post(
+        f"/api/tickets/{ticket.id}/public-reply", json={"body": phrase}
+    )
     assert response.status_code == 201, response.data
     track = auth.get(confirmed.location)
     assert phrase.encode() in track.data
@@ -583,7 +635,9 @@ def _(auth=auth_client, project=anon_enabled_project, sent=sent_mail):
 def _(c=client, project=anon_enabled_project, sent=sent_mail):
     answers = problem_answers()
     email = f"ai-{uuid.uuid4().hex[:6]}@example.com"
-    reason = f"Because login is blocked for the whole billing team {uuid.uuid4().hex[:6]}."
+    reason = (
+        f"Because login is blocked for the whole billing team {uuid.uuid4().hex[:6]}."
+    )
 
     def fake_enrich(_ticket, _kind, _answers, _projects):
         return {
@@ -603,7 +657,8 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     assert ticket.project == project.id
     assert ticket.status == "intake"
     note = TicketUpdateMessage.get(
-        (TicketUpdateMessage.ticket == ticket.id) & (TicketUpdateMessage.title == "Intake assist")
+        (TicketUpdateMessage.ticket == ticket.id)
+        & (TicketUpdateMessage.title == "Intake assist")
     )
     assert reason in note.message
     assert note.public == 0
@@ -625,7 +680,8 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     assert ticket.estimate_minutes is None
     assert ticket.project == "TRIAGE"
     note = TicketUpdateMessage.get(
-        (TicketUpdateMessage.ticket == ticket.id) & (TicketUpdateMessage.title == "Intake assist")
+        (TicketUpdateMessage.ticket == ticket.id)
+        & (TicketUpdateMessage.title == "Intake assist")
     )
     assert note.message == "Intake assist could not score this ticket."
 
@@ -636,7 +692,9 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
 
     answers = problem_answers()
     email = f"keep-{uuid.uuid4().hex[:6]}@example.com"
-    with patch("app.utils.anon_enrich.handle_anon_ticket_enrich", lambda **_kwargs: None):
+    with patch(
+        "app.utils.anon_enrich.handle_anon_ticket_enrich", lambda **_kwargs: None
+    ):
         assert _submit(c, answers, email).status_code == 201
         _confirm(c, sent, email)
     ticket = Ticket.get(Ticket.title == answers["title"])
@@ -657,7 +715,8 @@ def _(c=client, project=anon_enabled_project, sent=sent_mail):
     ticket = Ticket.get(Ticket.id == ticket.id)
     assert ticket.priority == "low"
     note = TicketUpdateMessage.get(
-        (TicketUpdateMessage.ticket == ticket.id) & (TicketUpdateMessage.title == "Intake assist")
+        (TicketUpdateMessage.ticket == ticket.id)
+        & (TicketUpdateMessage.title == "Intake assist")
     )
     assert "staff priority" in note.message
 
@@ -686,19 +745,36 @@ def _():
             {
                 "headline": "Login fails after a password reset",
                 "notes": [
-                    {"field": "title", "ok": True, "message": "The name says the login failure."},
-                    {"field": "detail", "ok": True, "message": "The reset then wrong password is specific."},
-                    {"field": "system", "ok": True, "message": "Chrome on Windows is enough to look."},
+                    {
+                        "field": "title",
+                        "ok": True,
+                        "message": "The name says the login failure.",
+                    },
+                    {
+                        "field": "detail",
+                        "ok": True,
+                        "message": "The reset then wrong password is specific.",
+                    },
+                    {
+                        "field": "system",
+                        "ok": True,
+                        "message": "Chrome on Windows is enough to look.",
+                    },
                 ],
             }
         )
 
     answers = problem_answers("fair")
     with (
-        patch("app.utils.anon_enrich.get_ai_config", return_value={"api_key": "test", "model": "test"}),
+        patch(
+            "app.utils.anon_enrich.get_ai_config",
+            return_value={"api_key": "test", "model": "test"},
+        ),
         patch("app.utils.anon_enrich._complete", complete),
     ):
-        verdict = review_anon_report("problem", answers, checked_fields("problem", answers))
+        verdict = review_anon_report(
+            "problem", answers, checked_fields("problem", answers)
+        )
     assert verdict["headline"]
     prompt = seen["user"]
     assert answers["detail"] in prompt
@@ -708,6 +784,179 @@ def _():
     assert "Enough: what broke, and where it shows up." in prompt
     assert "A missing version is fine" in prompt
     assert "When you are unsure whether one more detail is required, pass." in prompt
+
+
+def _model_reply(content, finish="stop"):
+    message = type("Message", (), {"content": content})()
+    choice = type("Choice", (), {"message": message, "finish_reason": finish})()
+    return type("Response", (), {"choices": [choice]})()
+
+
+class _ScriptedCompletions:
+    def __init__(self, script):
+        self.script = script
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class _ScriptedClient:
+    script = None
+
+    def __init__(self, **_kwargs):
+        self.chat = self
+
+    @property
+    def completions(self):
+        return _ScriptedClient.script
+
+
+@test("the report check accepts a fenced reply that names questions instead of keys")
+def _():
+    calls = {"n": 0}
+
+    def complete(_config, _system, _user, max_tokens):
+        calls["n"] += 1
+        calls["limit"] = max_tokens
+        return """```json
+{"headline": "Name the page where login breaks", "notes": [
+  {"field": "Title", "ok": "true", "message": "The name says login fails after a reset."},
+  {"field": "What is broken", "ok": "false", "message": "Name the page where the password is rejected."},
+  {"field": "system", "ok": "true", "message": "Chrome on Windows is enough to look."}
+]}
+```"""
+
+    answers = problem_answers("label")
+    with (
+        patch(
+            "app.utils.anon_enrich.get_ai_config",
+            return_value={"api_key": "test", "model": "test"},
+        ),
+        patch("app.utils.anon_enrich._complete", complete),
+    ):
+        verdict = review_anon_report(
+            "problem", answers, checked_fields("problem", answers)
+        )
+    assert calls["n"] == 1
+    assert [note["field"] for note in verdict["notes"]] == ["title", "detail", "system"]
+    assert verdict["notes"][1]["ok"] is False
+
+
+@test("the report check asks again when the first reply skips a question")
+def _():
+    calls = {"n": 0}
+
+    def complete(_config, _system, _user, max_tokens):
+        calls["n"] += 1
+        calls["last_limit"] = max_tokens
+        if calls["n"] == 1:
+            return json.dumps(
+                {
+                    "headline": "Add the system",
+                    "notes": [
+                        {
+                            "field": "title",
+                            "ok": True,
+                            "message": "The name says the login failure.",
+                        },
+                        {
+                            "field": "detail",
+                            "ok": True,
+                            "message": "The reset then wrong password is specific.",
+                        },
+                    ],
+                }
+            )
+        return json.dumps(
+            {
+                "headline": "Login fails after a password reset",
+                "notes": [
+                    {
+                        "field": "title",
+                        "ok": True,
+                        "message": "The name says the login failure.",
+                    },
+                    {
+                        "field": "detail",
+                        "ok": True,
+                        "message": "The reset then wrong password is specific.",
+                    },
+                    {
+                        "field": "system",
+                        "ok": True,
+                        "message": "Chrome on Windows is enough to look.",
+                    },
+                ],
+            }
+        )
+
+    answers = problem_answers("retry")
+    with (
+        patch(
+            "app.utils.anon_enrich.get_ai_config",
+            return_value={"api_key": "test", "model": "test"},
+        ),
+        patch("app.utils.anon_enrich._complete", complete),
+    ):
+        verdict = review_anon_report(
+            "problem", answers, checked_fields("problem", answers)
+        )
+    assert calls["n"] == 2
+    assert calls["last_limit"] == 8000
+    assert all(note["ok"] for note in verdict["notes"])
+
+
+@test("the model call turns reasoning off and retries a cut-off reply")
+def _():
+    script = _ScriptedCompletions(
+        [
+            _model_reply("not json at all"),
+            _model_reply('{"ok": true}'),
+        ]
+    )
+    _ScriptedClient.script = script
+    with patch("openai.OpenAI", _ScriptedClient):
+        text = _complete(
+            {
+                "api_key": "test",
+                "model": "x-ai/grok-4.3",
+                "base_url": "https://openrouter.ai/api/v1",
+            },
+            "system",
+            "user",
+            2000,
+        )
+    assert text == '{"ok": true}'
+    assert script.calls[0]["extra_body"] == {"reasoning": {"effort": "none"}}
+    assert script.calls[0]["max_tokens"] == 2000
+    assert script.calls[1]["extra_body"] == {"reasoning": {"effort": "none"}}
+    assert script.calls[1]["max_tokens"] == 8000
+
+
+@test("the model call leaves room for the answer when reasoning cannot be turned off")
+def _():
+    script = _ScriptedCompletions(
+        [
+            RuntimeError(
+                "reasoning effort none is not supported because reasoning is mandatory"
+            ),
+            _model_reply('{"ok": true}'),
+        ]
+    )
+    _ScriptedClient.script = script
+    with patch("openai.OpenAI", _ScriptedClient):
+        text = _complete(
+            {"api_key": "test", "model": "x-ai/grok-4.7"}, "system", "user", 2000
+        )
+    assert text == '{"ok": true}'
+    assert script.calls[0]["extra_body"] == {"reasoning": {"effort": "none"}}
+    assert script.calls[1]["extra_body"] == {"reasoning": {"effort": "low"}}
+    assert script.calls[1]["max_tokens"] == 8000
 
 
 @test("a configured review that fails stays closed")
